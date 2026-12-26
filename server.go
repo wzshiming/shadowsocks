@@ -15,6 +15,11 @@ type Server struct {
 	Logger Logger
 	// Context is default context
 	Context context.Context
+	// ConnContext optionally modifies the context used for a new connection,
+	// as that of http.Server does: the dials and listens for the connection
+	// get the context it returns, or Context if that is nil. The provided ctx
+	// is Context.
+	ConnContext func(ctx context.Context, conn net.Conn) context.Context
 	// CipherName is the name of the cipher
 	CipherName string
 	// Password use password authentication
@@ -63,7 +68,7 @@ func (s *Server) ServeConn(conn net.Conn) {
 }
 
 func (s *Server) serveConn(conn net.Conn) error {
-	ctx := s.context()
+	ctx := s.connContext(conn)
 	if s.HandshakeTimeout > 0 {
 		conn.SetReadDeadline(time.Now().Add(s.HandshakeTimeout))
 	}
@@ -109,4 +114,15 @@ func (s *Server) context() context.Context {
 		return context.Background()
 	}
 	return s.Context
+}
+
+// connContext is the context to serve conn with.
+func (s *Server) connContext(conn net.Conn) context.Context {
+	ctx := s.context()
+	if s.ConnContext != nil {
+		if connCtx := s.ConnContext(ctx, conn); connCtx != nil {
+			return connCtx
+		}
+	}
+	return ctx
 }
