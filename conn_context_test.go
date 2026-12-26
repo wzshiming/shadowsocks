@@ -53,3 +53,33 @@ func TestConnContext(t *testing.T) {
 		conn.Close()
 	}
 }
+
+// TestConnContextNil checks that a nil context of ConnContext is as if there were no ConnContext.
+func TestConnContextNil(t *testing.T) {
+	server, err := shadowsocks.NewSimpleServer("ss://dummy:@127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clients := make(chan any, 1)
+	server.Context = context.WithValue(context.Background(), clientKey{}, "server")
+	server.ConnContext = func(context.Context, net.Conn) context.Context { return nil }
+	server.ProxyDial = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		clients <- ctx.Value(clientKey{})
+		return nil, errors.New("refused by test")
+	}
+	client, conn := net.Pipe()
+	defer client.Close()
+	go server.ServeConn(conn)
+	client.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := client.Write([]byte("\x01\xc0\x00\x02\x01\x00\x50")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-clients:
+		if got != "server" {
+			t.Errorf("dialled with the context of %v, want that of the server", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("nothing was dialled")
+	}
+}
