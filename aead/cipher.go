@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -166,6 +167,10 @@ func (c *Cipher) Decrypt(dest, src []byte) (int, error) {
 // payloadSizeMask is the maximum size of payload in bytes.
 const payloadSizeMask = 0x3FFF // 16*1024 - 1
 
+type closeWriter interface {
+	CloseWrite() error
+}
+
 type cipherConn struct {
 	net.Conn
 	cipher *Cipher
@@ -191,6 +196,14 @@ func (c *cipherConn) Write(b []byte) (n int, err error) {
 		}
 	}
 	return c.w.Write(b)
+}
+
+// CloseWrite shuts down the writing side of the connection if it is supported.
+func (c *cipherConn) CloseWrite() error {
+	if cw, ok := c.Conn.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return errors.ErrUnsupported
 }
 
 type cipherWriter struct {

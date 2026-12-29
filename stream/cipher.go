@@ -3,6 +3,7 @@ package stream
 import (
 	"crypto/cipher"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net"
 
@@ -114,6 +115,10 @@ func (c *Cipher) Decrypt(dest, src []byte) (int, error) {
 	return len(src) - c.IvLen, nil
 }
 
+type closeWriter interface {
+	CloseWrite() error
+}
+
 type cipherConn struct {
 	cipher *Cipher
 	net.Conn
@@ -145,4 +150,12 @@ func (c *cipherConn) Write(b []byte) (n int, err error) {
 	}
 	c.enc.XORKeyStream(b, b)
 	return c.Conn.Write(b)
+}
+
+// CloseWrite shuts down the writing side of the connection if it is supported.
+func (c *cipherConn) CloseWrite() error {
+	if cw, ok := c.Conn.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return errors.ErrUnsupported
 }

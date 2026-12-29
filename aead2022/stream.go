@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/cipher"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -22,6 +23,10 @@ const (
 	// fixedRequestHeaderSize is type + timestamp + length.
 	fixedRequestHeaderSize = 1 + 8 + 2
 )
+
+type closeWriter interface {
+	CloseWrite() error
+}
 
 // clientConn is the client side of a stream. The request header is sent with
 // the first write so that it carries payload, or with the first read if the
@@ -62,6 +67,19 @@ func (c *clientConn) Write(b []byte) (int, error) {
 		return len(b), nil
 	}
 	return c.w.Write(b)
+}
+
+// CloseWrite shuts down the writing side of the connection if it is
+// supported. The request is sent first if nothing was written before.
+func (c *clientConn) CloseWrite() error {
+	cw, ok := c.Conn.(closeWriter)
+	if !ok {
+		return errors.ErrUnsupported
+	}
+	if _, err := c.request(nil); err != nil {
+		return err
+	}
+	return cw.CloseWrite()
 }
 
 func (c *clientConn) Read(b []byte) (int, error) {
@@ -195,6 +213,14 @@ func (c *serverConn) Write(b []byte) (int, error) {
 		return 0, err
 	}
 	return len(b), nil
+}
+
+// CloseWrite shuts down the writing side of the connection if it is supported.
+func (c *serverConn) CloseWrite() error {
+	if cw, ok := c.Conn.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return errors.ErrUnsupported
 }
 
 // writeResponse sends the response header together with the first payload chunk.

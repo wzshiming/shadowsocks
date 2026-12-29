@@ -85,19 +85,7 @@ func (s *Server) serveConn(conn net.Conn) error {
 		return err
 	}
 
-	var buf1, buf2 []byte
-	if s.BytesPool != nil {
-		buf1 = s.BytesPool.Get()
-		buf2 = s.BytesPool.Get()
-		defer func() {
-			s.BytesPool.Put(buf1)
-			s.BytesPool.Put(buf2)
-		}()
-	} else {
-		buf1 = make([]byte, 32*1024)
-		buf2 = make([]byte, 32*1024)
-	}
-	return tunnel(ctx, c, conn, buf1, buf2)
+	return tunnel(ctx, c, conn, s.BytesPool)
 }
 
 func (s *Server) proxyDial(ctx context.Context, network, address string) (net.Conn, error) {
