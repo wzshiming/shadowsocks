@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
+	"sync"
 
 	"github.com/wzshiming/shadowsocks"
 	"github.com/wzshiming/shadowsocks/internal/kdf"
@@ -206,11 +208,18 @@ func (c *cipherConn) CloseWrite() error {
 	return errors.ErrUnsupported
 }
 
+// maxWritePayload is the most payload written to the connection at once, as
+// much as the buffer of a relay has: two whole records and the rest.
+const maxWritePayload = 32 * 1024
+
+// writeBuffers are the buffers of cipherWriter.Write, which a connection
+// takes only while it writes.
+var writeBuffers sync.Pool
+
 type cipherWriter struct {
 	w     io.Writer
 	aead  cipher.AEAD
 	nonce []byte
-	buf   []byte
 }
 
 // newCipherWriter wraps an io.Writer with AEAD encryption.
@@ -218,35 +227,50 @@ func newCipherWriter(w io.Writer, aead cipher.AEAD) *cipherWriter {
 	return &cipherWriter{
 		w:     w,
 		aead:  aead,
-		buf:   make([]byte, 2+aead.Overhead()+payloadSizeMask+aead.Overhead()),
 		nonce: make([]byte, aead.NonceSize()),
 	}
 }
 
-// Write encrypts b and writes to the embedded io.Writer.
+// Write encrypts b and writes to the embedded io.Writer, several records at once.
 func (w *cipherWriter) Write(b []byte) (int, error) {
-	overhead := w.aead.Overhead()
+	if len(b) == 0 {
+		return 0, nil
+	}
+	buf, _ := writeBuffers.Get().(*[]byte)
+	if buf == nil {
+		buf = new([]byte)
+	}
+	defer writeBuffers.Put(buf)
+
 	n := 0
 	for n < len(b) {
-		buf := w.buf
-		payloadBuf := buf[2+overhead : 2+overhead+payloadSizeMask]
-		nr := copy(payloadBuf, b[n:])
-		n += nr
-		buf = buf[:2+overhead+nr+overhead]
-		payloadBuf = payloadBuf[:nr]
-		binary.BigEndian.PutUint16(buf[:2], uint16(nr))
-		w.aead.Seal(buf[:0], w.nonce, buf[:2], nil)
-		increment(w.nonce)
-
-		w.aead.Seal(payloadBuf[:0], w.nonce, payloadBuf, nil)
-		increment(w.nonce)
-
-		_, err := w.w.Write(buf)
-		if err != nil {
-			return 0, err
+		end := min(n+maxWritePayload, len(b))
+		out := (*buf)[:0]
+		for from := n; from < end; {
+			to := min(from+payloadSizeMask, end)
+			out = w.seal(out, b[from:to])
+			from = to
 		}
+		*buf = out
+		if _, err := w.w.Write(out); err != nil {
+			return n, err
+		}
+		n = end
 	}
 	return n, nil
+}
+
+// seal appends the record of payload to out.
+func (w *cipherWriter) seal(out, payload []byte) []byte {
+	overhead := w.aead.Overhead()
+	out = slices.Grow(out, 2+overhead+len(payload)+overhead)
+	size := out[len(out) : len(out)+2]
+	binary.BigEndian.PutUint16(size, uint16(len(payload)))
+	out = w.aead.Seal(out, w.nonce, size, nil)
+	increment(w.nonce)
+	out = w.aead.Seal(out, w.nonce, payload, nil)
+	increment(w.nonce)
+	return out
 }
 
 type cipherReader struct {
