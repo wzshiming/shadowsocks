@@ -12,7 +12,9 @@ type ListenPacket interface {
 	ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error)
 }
 
-func decryptPacket(c PacketDecrypter, p BytesPool, dist, src []byte) (n int, addr net.Addr, err error) {
+// decryptPacket decrypts src to dist. The address of the packet may be that of
+// a domain name, see toUDPAddr.
+func decryptPacket(c PacketDecrypter, p BytesPool, dist, src []byte) (n int, addr *Addr, err error) {
 	plain := getBytes(p)
 	defer putBytes(p, plain)
 	i, err := c.Decrypt(plain, src)
@@ -20,10 +22,7 @@ func decryptPacket(c PacketDecrypter, p BytesPool, dist, src []byte) (n int, add
 		return 0, nil, err
 	}
 	buf := bytes.NewBuffer(plain[:i])
-	a, err := socks.ReadAddr(buf)
-	if err == nil {
-		addr, err = toUDPAddr(a)
-	}
+	addr, err = socks.ReadAddr(buf)
 	if err != nil {
 		return 0, nil, fmt.Errorf("%w: %w", ErrInvalidPacket, err)
 	}

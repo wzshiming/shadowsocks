@@ -9,6 +9,10 @@ import (
 	"time"
 )
 
+// maxResolving bounds the packets to domain names a ServePacket call resolves
+// at the same time. More are dropped, as each keeps its buffer meanwhile.
+const maxResolving = 256
+
 type PacketServer struct {
 	// ProxyNetwork network between a proxy server and a client
 	ProxyNetwork string
@@ -86,15 +90,39 @@ func (p *PacketServer) ServePacket(conn net.PacketConn) error {
 		p.evict(func(key sessionKey, _ *session) bool { return key.owner == ps })
 	}()
 	go p.gcTask(ctx)
+	resolving := make(chan struct{}, maxResolving)
 	for {
 		buf := getBytes(p.BytesPool)
-		i, src, dest, reply, err := ps.readFrom(buf[:])
+		i, src, target, reply, err := ps.readFrom(buf[:])
 		if err != nil {
 			putBytes(p.BytesPool, buf)
 			return err
 		}
+		resolves := target.IP == nil
+		if resolves {
+			select {
+			case resolving <- struct{}{}:
+			default:
+				putBytes(p.BytesPool, buf)
+				if p.Logger != nil {
+					p.Logger.Println(fmt.Errorf("from %v: too many domain names being resolved, dropping packet to %v", src, target))
+				}
+				continue
+			}
+		}
 		go func() {
 			defer putBytes(p.BytesPool, buf)
+			// A slow resolver delays this packet alone, not those read after it.
+			dest, err := p.resolve(ctx, target)
+			if resolves {
+				<-resolving
+			}
+			if err != nil {
+				if p.Logger != nil {
+					p.Logger.Println(fmt.Errorf("from %v: %w", src, err))
+				}
+				return
+			}
 			p.forward(ctx, ps, src, dest, reply, buf[:i])
 		}()
 	}
@@ -148,6 +176,30 @@ func (p *PacketServer) proxyListenPacket(ctx context.Context, network, address s
 		proxyPacket = listenConfig.ListenPacket
 	}
 	return proxyPacket(ctx, network, address)
+}
+
+// resolve returns the address of target. That of a domain name is an IPv4 one
+// if there is any, as with net.ResolveUDPAddr.
+func (p *PacketServer) resolve(ctx context.Context, target *Addr) (net.Addr, error) {
+	if target.IP != nil {
+		return &net.UDPAddr{IP: target.IP, Port: target.Port}, nil
+	}
+	resolver := p.Resolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	addrs, err := resolver.LookupIPAddr(ctx, target.Name)
+	if err != nil {
+		return nil, err
+	}
+	addr := addrs[0]
+	for _, a := range addrs {
+		if a.IP.To4() != nil {
+			addr = a
+			break
+		}
+	}
+	return &net.UDPAddr{IP: addr.IP, Port: target.Port, Zone: addr.Zone}, nil
 }
 
 func (p *PacketServer) forward(ctx context.Context, conn *packetServer, src, dest net.Addr, reply PacketEncrypter, buf []byte) {
@@ -275,7 +327,7 @@ func (d *requestDecrypter) Decrypt(dist, src []byte) (n int, err error) {
 	return n, err
 }
 
-func (p *packetServer) readFrom(b []byte) (n int, ori, addr net.Addr, reply PacketEncrypter, err error) {
+func (p *packetServer) readFrom(b []byte) (n int, ori net.Addr, addr *Addr, reply PacketEncrypter, err error) {
 	buf := getBytes(p.BytesPool)
 	defer putBytes(p.BytesPool, buf)
 	request := requestDecrypter{cipher: p.Encryptor}
