@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 
 	"github.com/wzshiming/shadowsocks"
 	"github.com/wzshiming/shadowsocks/internal/kdf"
@@ -119,6 +120,13 @@ type closeWriter interface {
 	CloseWrite() error
 }
 
+// writeBufferSize is the most cipherConn.Write writes at once.
+const writeBufferSize = 32 * 1024
+
+// writeBuffers are the buffers of cipherConn.Write, which a connection takes
+// only while it writes.
+var writeBuffers = sync.Pool{New: func() any { return new([writeBufferSize]byte) }}
+
 type cipherConn struct {
 	cipher *Cipher
 	net.Conn
@@ -134,11 +142,8 @@ func (c *cipherConn) Read(b []byte) (n int, err error) {
 		}
 	}
 	n, err = c.Conn.Read(b)
-	if err != nil {
-		return 0, err
-	}
-	c.dec.XORKeyStream(b, b[:n])
-	return n, nil
+	c.dec.XORKeyStream(b[:n], b[:n])
+	return n, err
 }
 
 func (c *cipherConn) Write(b []byte) (n int, err error) {
@@ -148,8 +153,19 @@ func (c *cipherConn) Write(b []byte) (n int, err error) {
 			return 0, err
 		}
 	}
-	c.enc.XORKeyStream(b, b)
-	return c.Conn.Write(b)
+	buf := writeBuffers.Get().(*[writeBufferSize]byte)
+	defer writeBuffers.Put(buf)
+	for n < len(b) {
+		// b is the caller's, and must not be changed.
+		chunk := buf[:min(len(b)-n, len(buf))]
+		c.enc.XORKeyStream(chunk, b[n:n+len(chunk)])
+		m, err := c.Conn.Write(chunk)
+		n += m
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
 }
 
 // CloseWrite shuts down the writing side of the connection if it is supported.
