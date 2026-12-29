@@ -16,6 +16,8 @@ var (
 	errCipher = errors.New("cipher unavailable")
 	srcAddr   = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1001}
 	destAddr  = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 1002}
+
+	destTarget = &Addr{IP: destAddr.IP, Port: destAddr.Port}
 )
 
 type plainCipher struct{}
@@ -41,7 +43,7 @@ func (c failingCipher) ServerPacket([]byte, []byte) (int, PacketEncrypter, error
 
 type countingPool struct{ gets, puts atomic.Int32 }
 
-func (p *countingPool) Get() []byte { p.gets.Add(1); return make([]byte, 32*1024) }
+func (p *countingPool) Get() []byte { p.gets.Add(1); return make([]byte, maxPacketSize) }
 func (p *countingPool) Put([]byte)  { p.puts.Add(1) }
 
 type fakeRead struct {
@@ -394,9 +396,8 @@ func TestPacketServerReaderExitClosesSession(t *testing.T) {
 	p := NewPacketServer()
 	p.ProxyPacket = func(context.Context, string, string) (net.PacketConn, error) { return forward, nil }
 	ps := &packetServer{PacketConn: newFakePacketConn(), Encryptor: plainCipher{}}
-	if _, err := p.session(context.Background(), ps, srcAddr, destAddr, plainCipher{}); err != nil {
-		t.Fatal(err)
-	}
+	p.forward(context.Background(), ps, srcAddr, destTarget, plainCipher{}, []byte("hi"))
+	recv(t, forward.writes)
 	forward.reads <- fakeRead{err: errBoom}
 	waitFor(t, "forward closed", func() bool { return forward.closes.Load() == 1 })
 	if got := tableLen(p); got != 0 {
@@ -415,18 +416,18 @@ func TestPacketServerReaderExitKeepsReplacement(t *testing.T) {
 	p.ProxyPacket = func(context.Context, string, string) (net.PacketConn, error) { return <-forwards, nil }
 	ps := &packetServer{PacketConn: newFakePacketConn(), Encryptor: plainCipher{}}
 	ctx := context.Background()
-	if _, err := p.session(ctx, ps, srcAddr, destAddr, plainCipher{}); err != nil {
-		t.Fatal(err)
-	}
-	key := sessionKey{owner: ps, src: srcAddr.String(), dest: destAddr.String()}
+	p.forward(ctx, ps, srcAddr, destTarget, plainCipher{}, []byte("hi"))
+	recv(t, first.writes)
+	key := sessionKey{owner: ps, src: srcAddr.String(), dest: destTarget.String()}
 	// Window between gc removing the entry and the first reader noticing.
 	p.connTableMut.Lock()
 	delete(p.connTable, key)
 	p.connTableMut.Unlock()
-	replacement, err := p.session(ctx, ps, srcAddr, destAddr, plainCipher{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	p.forward(ctx, ps, srcAddr, destTarget, plainCipher{}, []byte("hi"))
+	recv(t, second.writes)
+	p.connTableMut.Lock()
+	replacement := p.connTable[key]
+	p.connTableMut.Unlock()
 
 	first.reads <- fakeRead{err: errBoom}
 	waitFor(t, "first reader exit", func() bool { return pool.puts.Load() == 1 })
@@ -440,41 +441,39 @@ func TestPacketServerReaderExitKeepsReplacement(t *testing.T) {
 	}
 }
 
-func TestPacketServerSessionConcurrentSameKey(t *testing.T) {
-	first, second := newFakePacketConn(), newFakePacketConn()
-	forwards := make(chan net.PacketConn, 2)
-	forwards <- first
-	forwards <- second
-	var entered sync.WaitGroup
-	entered.Add(2)
+// TestPacketServerKeepsOrder has packets arrive while their session opens and
+// after.
+func TestPacketServerKeepsOrder(t *testing.T) {
+	forward := newFakePacketConn()
+	forward.writes = make(chan fakeWrite, 3*maxQueued)
 	release := make(chan struct{})
 	p := NewPacketServer()
 	p.ProxyPacket = func(context.Context, string, string) (net.PacketConn, error) {
-		entered.Done()
 		<-release
-		return <-forwards, nil
+		return forward, nil
 	}
 	ps := &packetServer{PacketConn: newFakePacketConn(), Encryptor: plainCipher{}}
-
-	results := make(chan *session, 2)
-	for i := 0; i != 2; i++ {
-		go func() {
-			sess, err := p.session(context.Background(), ps, srcAddr, destAddr, plainCipher{})
-			if err != nil {
-				t.Error(err)
-			}
-			results <- sess
-		}()
+	total := 3 * maxQueued
+	buf := make([]byte, 1)
+	for i := range total {
+		if i == maxQueued {
+			close(release)
+			waitFor(t, "session to open", func() bool {
+				p.connTableMut.Lock()
+				defer p.connTableMut.Unlock()
+				for _, sess := range p.connTable {
+					return sess.ready
+				}
+				return false
+			})
+		}
+		// The caller uses its buffer again.
+		buf[0] = byte(i)
+		p.forward(context.Background(), ps, srcAddr, destTarget, plainCipher{}, buf)
 	}
-	entered.Wait()
-	close(release)
-	if recv(t, results) != recv(t, results) {
-		t.Fatal("distinct sessions for one key")
-	}
-	if got := first.closes.Load() + second.closes.Load(); got != 1 {
-		t.Fatalf("redundant forward closes = %d, want 1", got)
-	}
-	if got := tableLen(p); got != 1 {
-		t.Fatalf("table len = %d, want 1", got)
+	for i := range total {
+		if got := recv(t, forward.writes).data[0]; got != byte(i) {
+			t.Fatalf("packet %d is %d", i, got)
+		}
 	}
 }

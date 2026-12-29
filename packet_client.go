@@ -82,8 +82,8 @@ type packetClient struct {
 }
 
 func (p *packetClient) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
-	buf := getBytes(p.BytesPool)
-	defer putBytes(p.BytesPool, buf)
+	buf, release := getPacketBytes(p.BytesPool)
+	defer release()
 	for {
 		n, _, err := p.PacketConn.ReadFrom(buf)
 		if err != nil {
@@ -104,8 +104,8 @@ func (p *packetClient) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 }
 
 func (p *packetClient) WriteTo(b []byte, addr net.Addr) (n int, err error) {
-	buf := getBytes(p.BytesPool)
-	defer putBytes(p.BytesPool, buf)
+	buf, release := getPacketBytes(p.BytesPool)
+	defer release()
 	n, err = encryptPacket(p.Encryptor, p.BytesPool, buf, b, addr)
 	if err != nil {
 		return 0, err

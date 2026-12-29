@@ -1,6 +1,7 @@
 package shadowsocks
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,9 +10,14 @@ import (
 	"time"
 )
 
-// maxResolving bounds the packets to domain names a ServePacket call resolves
-// at the same time. More are dropped, as each keeps its buffer meanwhile.
-const maxResolving = 256
+const (
+	// maxResolving bounds the sessions of a ServePacket call that resolve a
+	// domain name at the same time. The packets of more are dropped.
+	maxResolving = 256
+	// maxQueued bounds the packets that wait for their session to open. More
+	// are dropped.
+	maxQueued = 64
+)
 
 type PacketServer struct {
 	// ProxyNetwork network between a proxy server and a client
@@ -46,17 +52,25 @@ type PacketServer struct {
 }
 
 // sessionKey scopes a relay session to the ServePacket call that admitted it.
+// dest is the target as the client names it, which may be a domain name.
 type sessionKey struct {
 	owner     *packetServer
 	src, dest string
 }
 
+// session is guarded by connTableMut.
 type session struct {
 	last time.Time
+	// conn reaches dest. Both are set once the session is open.
 	conn net.PacketConn
+	dest net.Addr
 	// reply encrypts the packets sent back to the client, it follows the
-	// latest packet of the client. Guarded by connTableMut.
+	// latest packet of the client.
 	reply PacketEncrypter
+	// ready is set once ServePacket writes to conn itself. Until then the
+	// packets wait in queue for the goroutine of the session.
+	ready bool
+	queue [][]byte
 }
 
 func NewPacketServer() *PacketServer {
@@ -77,6 +91,9 @@ func (p *PacketServer) ListenAndServe(network, addr string) error {
 	return p.ServePacket(l)
 }
 
+// ServePacket reads the packets of conn and forwards them in the order they
+// arrive. Each session has one goroutine, which opens it and then relays the
+// replies.
 func (p *PacketServer) ServePacket(conn net.PacketConn) error {
 	ps := &packetServer{
 		PacketConn: conn,
@@ -90,41 +107,14 @@ func (p *PacketServer) ServePacket(conn net.PacketConn) error {
 		p.evict(func(key sessionKey, _ *session) bool { return key.owner == ps })
 	}()
 	go p.gcTask(ctx)
-	resolving := make(chan struct{}, maxResolving)
+	buf, release := getPacketBytes(p.BytesPool)
+	defer release()
 	for {
-		buf := getBytes(p.BytesPool)
-		i, src, target, reply, err := ps.readFrom(buf[:])
+		n, src, target, reply, err := ps.readFrom(buf)
 		if err != nil {
-			putBytes(p.BytesPool, buf)
 			return err
 		}
-		resolves := target.IP == nil
-		if resolves {
-			select {
-			case resolving <- struct{}{}:
-			default:
-				putBytes(p.BytesPool, buf)
-				if p.Logger != nil {
-					p.Logger.Println(fmt.Errorf("from %v: too many domain names being resolved, dropping packet to %v", src, target))
-				}
-				continue
-			}
-		}
-		go func() {
-			defer putBytes(p.BytesPool, buf)
-			// A slow resolver delays this packet alone, not those read after it.
-			dest, err := p.resolve(ctx, target)
-			if resolves {
-				<-resolving
-			}
-			if err != nil {
-				if p.Logger != nil {
-					p.Logger.Println(fmt.Errorf("from %v: %w", src, err))
-				}
-				return
-			}
-			p.forward(ctx, ps, src, dest, reply, buf[:i])
-		}()
+		p.forward(ctx, ps, src, target, reply, buf[:n])
 	}
 }
 
@@ -165,7 +155,10 @@ func (p *PacketServer) evict(match func(sessionKey, *session) bool) {
 	}
 	p.connTableMut.Unlock()
 	for _, sess := range evicted {
-		sess.conn.Close()
+		// One that is still opening closes what it opens itself.
+		if sess.conn != nil {
+			sess.conn.Close()
+		}
 	}
 }
 
@@ -202,102 +195,133 @@ func (p *PacketServer) resolve(ctx context.Context, target *Addr) (net.Addr, err
 	return &net.UDPAddr{IP: addr.IP, Port: target.Port, Zone: addr.Zone}, nil
 }
 
-func (p *PacketServer) forward(ctx context.Context, conn *packetServer, src, dest net.Addr, reply PacketEncrypter, buf []byte) {
-	sess, err := p.session(ctx, conn, src, dest, reply)
-	if err != nil {
-		if p.Logger != nil {
-			p.Logger.Println(err)
+// forward sends a packet to target. It does not wait for a session to open:
+// the packets of one that does are queued for its goroutine.
+func (p *PacketServer) forward(ctx context.Context, conn *packetServer, src net.Addr, target *Addr, reply PacketEncrypter, payload []byte) {
+	key := sessionKey{owner: conn, src: src.String(), dest: target.String()}
+
+	p.connTableMut.Lock()
+	sess := p.connTable[key]
+	if sess == nil {
+		if target.IP == nil {
+			if conn.resolving >= maxResolving {
+				p.connTableMut.Unlock()
+				p.log(fmt.Errorf("from %v: too many domain names being resolved, dropping packet to %v", src, target))
+				return
+			}
+			conn.resolving++
+		}
+		sess = &session{}
+		p.connTable[key] = sess
+		go p.serveSession(ctx, key, sess, src, target)
+	}
+	sess.last = time.Now()
+	sess.reply = reply
+	if !sess.ready {
+		full := len(sess.queue) >= maxQueued
+		if !full {
+			sess.queue = append(sess.queue, bytes.Clone(payload))
+		}
+		p.connTableMut.Unlock()
+		if full {
+			p.log(fmt.Errorf("from %v: too many packets waiting, dropping packet to %v", src, target))
 		}
 		return
 	}
-	_, err = sess.conn.WriteTo(buf, dest)
-	if err != nil {
-		if p.Logger != nil {
-			p.Logger.Println(err)
-		}
-	}
+	p.connTableMut.Unlock()
 
+	// These no longer change once the session is ready.
+	if _, err := sess.conn.WriteTo(payload, sess.dest); err != nil {
+		p.log(err)
+	}
 }
 
-func (p *PacketServer) session(ctx context.Context, conn *packetServer, src, dest net.Addr, reply PacketEncrypter) (*session, error) {
-	key := sessionKey{owner: conn, src: src.String(), dest: dest.String()}
+// serveSession opens sess, sends the packets that waited for it and relays the
+// replies until the session ends.
+func (p *PacketServer) serveSession(ctx context.Context, key sessionKey, sess *session, src net.Addr, target *Addr) {
+	defer p.drop(key, sess)
 
-	p.connTableMut.Lock()
-	sess, ok := p.connTable[key]
-	if ok {
-		sess.last = time.Now()
-		sess.reply = reply
+	dest, err := p.resolve(ctx, target)
+	if target.IP == nil {
+		p.connTableMut.Lock()
+		key.owner.resolving--
 		p.connTableMut.Unlock()
-		return sess, nil
 	}
-	p.connTableMut.Unlock()
-
+	if err != nil {
+		p.log(fmt.Errorf("from %v: %w", src, err))
+		return
+	}
 	forward, err := p.proxyListenPacket(ctx, p.ProxyNetwork, ":0")
 	if err != nil {
-		return nil, err
+		p.log(err)
+		return
 	}
 
-	sess = &session{
-		last:  time.Now(),
-		conn:  forward,
-		reply: reply,
-	}
-	// Re-check to avoid leaking forward when another goroutine won the race.
 	p.connTableMut.Lock()
-	if err := ctx.Err(); err != nil {
+	if p.connTable[key] != sess {
+		// The session ended while it was opening.
 		p.connTableMut.Unlock()
 		forward.Close()
-		return nil, err
+		return
 	}
-	if exist, ok := p.connTable[key]; ok {
-		exist.last = time.Now()
-		exist.reply = reply
+	sess.conn, sess.dest = forward, dest
+	for len(sess.queue) > 0 {
+		queue := sess.queue
+		sess.queue = nil
 		p.connTableMut.Unlock()
-		forward.Close()
-		return exist, nil
-	}
-	p.connTable[key] = sess
-	p.connTableMut.Unlock()
-
-	go func() {
-		buf := getBytes(p.BytesPool)
-		defer putBytes(p.BytesPool, buf)
-		defer func() {
-			// Whoever removes the table entry closes the forward.
-			p.connTableMut.Lock()
-			if p.connTable[key] != sess {
-				p.connTableMut.Unlock()
-				return
-			}
-			delete(p.connTable, key)
-			p.connTableMut.Unlock()
-			forward.Close()
-		}()
-		reply := dest.String()
-		for {
-			n, addr, err := forward.ReadFrom(buf[:])
-			if err != nil {
-				if p.Logger != nil && !errors.Is(err, net.ErrClosed) {
-					p.Logger.Println(err)
-				}
-				return
-			}
-			if addr.String() != reply {
-				continue
-			}
-			p.connTableMut.Lock()
-			enc := sess.reply
-			p.connTableMut.Unlock()
-			_, err = conn.writeTo(enc, buf[:n], dest, src)
-			if err != nil {
-				if p.Logger != nil {
-					p.Logger.Println(err)
-				}
-				return
+		for _, payload := range queue {
+			if _, err := forward.WriteTo(payload, dest); err != nil {
+				p.log(err)
 			}
 		}
-	}()
-	return sess, nil
+		p.connTableMut.Lock()
+	}
+	sess.ready = true
+	p.connTableMut.Unlock()
+
+	buf, release := getPacketBytes(p.BytesPool)
+	defer release()
+	want := dest.String()
+	for {
+		n, addr, err := forward.ReadFrom(buf)
+		if err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				p.log(err)
+			}
+			return
+		}
+		if addr.String() != want {
+			continue
+		}
+		p.connTableMut.Lock()
+		reply := sess.reply
+		p.connTableMut.Unlock()
+		if _, err := key.owner.writeTo(reply, buf[:n], dest, src); err != nil {
+			// A reply that is too large does not end the session.
+			p.log(err)
+		}
+	}
+}
+
+// drop removes sess, unless that is done already. Whoever removes the table
+// entry closes the connection.
+func (p *PacketServer) drop(key sessionKey, sess *session) {
+	p.connTableMut.Lock()
+	if p.connTable[key] != sess {
+		p.connTableMut.Unlock()
+		return
+	}
+	delete(p.connTable, key)
+	p.connTableMut.Unlock()
+	if sess.conn != nil {
+		sess.conn.Close()
+	}
+}
+
+func (p *PacketServer) log(err error) {
+	if p.Logger != nil {
+		p.Logger.Println(err)
+	}
 }
 
 func (p *PacketServer) context() context.Context {
@@ -312,6 +336,10 @@ type packetServer struct {
 	Encryptor Cipher
 	BytesPool BytesPool
 	Logger    Logger
+
+	// resolving counts the sessions that resolve a domain name. Guarded by
+	// PacketServer.connTableMut.
+	resolving int
 }
 
 // readFrom reads the next valid packet. reply encrypts the packets sent back to its sender.
@@ -328,8 +356,8 @@ func (d *requestDecrypter) Decrypt(dist, src []byte) (n int, err error) {
 }
 
 func (p *packetServer) readFrom(b []byte) (n int, ori net.Addr, addr *Addr, reply PacketEncrypter, err error) {
-	buf := getBytes(p.BytesPool)
-	defer putBytes(p.BytesPool, buf)
+	buf, release := getPacketBytes(p.BytesPool)
+	defer release()
 	request := requestDecrypter{cipher: p.Encryptor}
 	for {
 		n, a, err := p.PacketConn.ReadFrom(buf)
@@ -350,8 +378,8 @@ func (p *packetServer) readFrom(b []byte) (n int, ori net.Addr, addr *Addr, repl
 }
 
 func (p *packetServer) writeTo(reply PacketEncrypter, b []byte, ori, addr net.Addr) (n int, err error) {
-	buf := getBytes(p.BytesPool)
-	defer putBytes(p.BytesPool, buf)
+	buf, release := getPacketBytes(p.BytesPool)
+	defer release()
 	n, err = encryptPacket(reply, p.BytesPool, buf, b, ori)
 	if err != nil {
 		return 0, err
