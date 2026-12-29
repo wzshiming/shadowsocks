@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/url"
+	"time"
 )
 
 // SimpleServer is a simplified server, which can be configured as easily as client.
@@ -27,6 +28,7 @@ func NewSimpleServer(addr string) (*SimpleServer, error) {
 	s.CipherName = cfg.CipherName
 	s.Password = cfg.Password
 	s.Cipher = cfg.Cipher
+	s.HandshakeTimeout = 10 * time.Second
 	return s, nil
 }
 
