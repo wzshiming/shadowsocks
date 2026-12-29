@@ -88,7 +88,7 @@ func (c *Cipher) initDecrypt(r io.Reader) (cipher.Stream, error) {
 }
 
 func (c *Cipher) Encrypt(dest, src []byte) (int, error) {
-	if len(dest) <= c.IvLen {
+	if len(dest) < c.IvLen+len(src) {
 		return 0, io.ErrShortBuffer
 	}
 	iv := dest[:c.IvLen]

@@ -1,6 +1,7 @@
 package shadowsocks_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/cipher"
 	"crypto/rand"
@@ -304,6 +305,38 @@ func startPacketEcho(t *testing.T, userinfo string) (echo net.PacketConn, remote
 	}
 	t.Cleanup(func() { client.Close() })
 	return echo, remote, client
+}
+
+func TestPacketLarge(t *testing.T) {
+	for _, method := range []string{"aes-128-cfb:123", "aes-128-gcm:123", "2022-blake3-aes-256-gcm:" + key32} {
+		t.Run(method, func(t *testing.T) {
+			target, err := net.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Close()
+			_, _, client := startPacketEcho(t, method)
+
+			want := bytes.Repeat([]byte("0123456789"), 6400)
+			buf := make([]byte, 65536)
+			if _, err := client.WriteTo(want, target.LocalAddr()); err != nil {
+				t.Fatal(err)
+			}
+			target.SetReadDeadline(time.Now().Add(5 * time.Second))
+			n, from, err := target.ReadFrom(buf)
+			if err != nil || !bytes.Equal(buf[:n], want) {
+				t.Fatalf("target got %d bytes, %v", n, err)
+			}
+			if _, err := target.WriteTo(want, from); err != nil {
+				t.Fatal(err)
+			}
+			client.SetReadDeadline(time.Now().Add(5 * time.Second))
+			n, _, err = client.ReadFrom(buf)
+			if err != nil || !bytes.Equal(buf[:n], want) {
+				t.Fatalf("client got %d bytes, %v", n, err)
+			}
+		})
+	}
 }
 
 func TestPacketDiscardInvalid(t *testing.T) {
